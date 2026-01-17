@@ -1,4 +1,31 @@
 #!/usr/bin/env node
+/**
+ * Antigravity Chat Mirror Server
+ *
+ * This server connects to Antigravity's Chrome DevTools Protocol (CDP) endpoint
+ * to capture chat snapshots and serve them via HTTP/WebSocket for mobile viewing.
+ *
+ * REQUIREMENTS:
+ * 1. Antigravity must be started with: antigravity --remote-debugging-port=9000
+ * 2. A project/chat window must be open (not just the Launchpad)
+ *
+ * USAGE:
+ *   PORT=3001 node server.js
+ *
+ * ENDPOINTS:
+ *   GET  /           - Web UI for viewing chat
+ *   GET  /snapshot   - JSON snapshot of current chat state
+ *   POST /send       - Send a message to Antigravity (body: { message: "..." })
+ *   WS   /           - WebSocket for real-time snapshot updates
+ *
+ * HOW IT WORKS:
+ * - Connects to CDP on ports 9000-9003
+ * - Finds the main workbench window (workbench.html, NOT workbench-jetski-agent.html)
+ * - The workbench contains an iframe with id="antigravity.agentPanel"
+ * - Inside that iframe is the #cascade element with chat content
+ * - Polls every 3 seconds for changes and broadcasts to connected clients
+ */
+
 import express from 'express';
 import { WebSocketServer } from 'ws';
 import http from 'http';
@@ -9,8 +36,9 @@ import { dirname, join } from 'path';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
+// CDP discovery ports - Antigravity uses --remote-debugging-port to expose CDP
 const PORTS = [9000, 9001, 9002, 9003];
-const POLL_INTERVAL = 3000; // 3 seconds
+const POLL_INTERVAL = 3000; // Poll for chat changes every 3 seconds
 
 // Shared CDP connection
 let cdpConnection = null;
@@ -35,8 +63,8 @@ async function discoverCDP() {
     for (const port of PORTS) {
         try {
             const list = await getJson(`http://127.0.0.1:${port}/json/list`);
-            // Look for workbench specifically (where #cascade exists, which has the chat) 
-            const found = list.find(t => t.url?.includes('workbench.html') || (t.title && t.title.includes('workbench')));
+            // Look for workbench.html (not workbench-jetski) - this is the main window with the chat
+            const found = list.find(t => t.url?.includes('workbench.html') && !t.url?.includes('workbench-jetski'));
             if (found && found.webSocketDebuggerUrl) {
                 return { port, url: found.webSocketDebuggerUrl };
             }
@@ -87,31 +115,42 @@ async function connectCDP(url) {
 // Capture chat snapshot
 async function captureSnapshot(cdp) {
     const CAPTURE_SCRIPT = `(() => {
-        const cascade = document.getElementById('cascade');
-        if (!cascade) return { error: 'cascade not found' };
-        
-        const cascadeStyles = window.getComputedStyle(cascade);
-        
+        // Access the iframe that contains the chat
+        const iframe = document.getElementById('antigravity.agentPanel');
+        if (!iframe) return { error: 'iframe not found' };
+
+        let doc;
+        try {
+            doc = iframe.contentDocument || iframe.contentWindow.document;
+        } catch(e) {
+            return { error: 'cannot access iframe: ' + e.message };
+        }
+
+        const cascade = doc.getElementById('cascade');
+        if (!cascade) return { error: 'cascade not found in iframe' };
+
+        const cascadeStyles = iframe.contentWindow.getComputedStyle(cascade);
+
         // Clone cascade to modify it without affecting the original
         const clone = cascade.cloneNode(true);
-        
+
         // Remove the input box / chat window (last direct child div containing contenteditable)
         const inputContainer = clone.querySelector('[contenteditable="true"]')?.closest('div[id^="cascade"] > div');
         if (inputContainer) {
             inputContainer.remove();
         }
-        
+
         const html = clone.outerHTML;
-        
+
         let allCSS = '';
-        for (const sheet of document.styleSheets) {
+        for (const sheet of doc.styleSheets) {
             try {
                 for (const rule of sheet.cssRules) {
                     allCSS += rule.cssText + '\\n';
                 }
             } catch (e) { }
         }
-        
+
         return {
             html: html,
             css: allCSS,
@@ -125,8 +164,7 @@ async function captureSnapshot(cdp) {
         try {
             const result = await cdp.call("Runtime.evaluate", {
                 expression: CAPTURE_SCRIPT,
-                returnByValue: true,
-                contextId: ctx.id
+                returnByValue: true
             });
 
             if (result.result && result.result.value) {
@@ -135,35 +173,57 @@ async function captureSnapshot(cdp) {
         } catch (e) { }
     }
 
+    // Try without context as fallback
+    try {
+        const result = await cdp.call("Runtime.evaluate", {
+            expression: CAPTURE_SCRIPT,
+            returnByValue: true
+        });
+        if (result.result && result.result.value) {
+            return result.result.value;
+        }
+    } catch (e) { }
+
     return null;
 }
 
 // Inject message into Antigravity
 async function injectMessage(cdp, text) {
     const EXPRESSION = `(async () => {
-        const cancel = document.querySelector('[data-tooltip-id="input-send-button-cancel-tooltip"]');
+        // Access the iframe that contains the chat
+        const iframe = document.getElementById('antigravity.agentPanel');
+        if (!iframe) return { ok:false, error:"iframe_not_found" };
+
+        let doc;
+        try {
+            doc = iframe.contentDocument || iframe.contentWindow.document;
+        } catch(e) {
+            return { ok:false, error:"cannot_access_iframe" };
+        }
+
+        const cancel = doc.querySelector('[data-tooltip-id="input-send-button-cancel-tooltip"]');
         if (cancel && cancel.offsetParent !== null) return { ok:false, reason:"busy" };
 
-        const editors = [...document.querySelectorAll('#cascade [data-lexical-editor="true"][contenteditable="true"][role="textbox"]')]
+        const editors = [...doc.querySelectorAll('#cascade [data-lexical-editor="true"][contenteditable="true"][role="textbox"]')]
             .filter(el => el.offsetParent !== null);
         const editor = editors.at(-1);
         if (!editor) return { ok:false, error:"editor_not_found" };
 
         editor.focus();
-        document.execCommand?.("selectAll", false, null);
-        document.execCommand?.("delete", false, null);
+        doc.execCommand?.("selectAll", false, null);
+        doc.execCommand?.("delete", false, null);
 
         let inserted = false;
-        try { inserted = !!document.execCommand?.("insertText", false, "${text.replace(/"/g, '\\"').replace(/\n/g, '\\n')}"); } catch {}
+        try { inserted = !!doc.execCommand?.("insertText", false, "${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')}"); } catch {}
         if (!inserted) {
-            editor.textContent = "${text.replace(/"/g, '\\"').replace(/\n/g, '\\n')}";
-            editor.dispatchEvent(new InputEvent("beforeinput", { bubbles:true, inputType:"insertText", data:"${text.replace(/"/g, '\\"').replace(/\n/g, '\\n')}" }));
-            editor.dispatchEvent(new InputEvent("input", { bubbles:true, inputType:"insertText", data:"${text.replace(/"/g, '\\"').replace(/\n/g, '\\n')}" }));
+            editor.textContent = "${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')}";
+            editor.dispatchEvent(new InputEvent("beforeinput", { bubbles:true, inputType:"insertText", data:"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')}" }));
+            editor.dispatchEvent(new InputEvent("input", { bubbles:true, inputType:"insertText", data:"${text.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n')}" }));
         }
 
         await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-        const submit = document.querySelector("svg.lucide-arrow-right")?.closest("button");
+        const submit = doc.querySelector("svg.lucide-arrow-right")?.closest("button");
         if (submit && !submit.disabled) {
             submit.click();
             return { ok:true, method:"click_submit" };
@@ -172,7 +232,7 @@ async function injectMessage(cdp, text) {
         // Submit button not found, but text is inserted - trigger Enter key
         editor.dispatchEvent(new KeyboardEvent("keydown", { bubbles:true, key:"Enter", code:"Enter" }));
         editor.dispatchEvent(new KeyboardEvent("keyup", { bubbles:true, key:"Enter", code:"Enter" }));
-        
+
         return { ok:true, method:"enter_keypress" };
     })()`;
 
